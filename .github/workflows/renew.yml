@@ -17,6 +17,19 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Install sing-box
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -Po '"tag_name": "v\K[^"]*')
+          echo "Installing sing-box v${VERSION}..."
+          curl -fsSL -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
+          tar -xzf sing-box.tar.gz
+          sudo mv "sing-box-${VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          rm -rf sing-box.tar.gz "sing-box-${VERSION}-linux-amd64"
+          sing-box version
+
       - name: Install dependencies
         run: |
           pip install playwright
@@ -26,6 +39,7 @@ jobs:
       - name: Run Auto Renew Script
         env:
           COOKIE: ${{ secrets.COOKIE1 }}
+          HY2_URI: ${{ secrets.HY2_URI }}
         run: |
           python renew.py
 
