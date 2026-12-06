@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime
 from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import sync_playwright
 
@@ -44,7 +45,6 @@ def build_singbox_config(hy2_uri: str) -> dict:
 
     port = parsed.port or 443
 
-    # 兼容 hy2://password@host:port 以及 hy2://user:pass@host:port
     if parsed.username and parsed.password:
         password = f"{unquote(parsed.username)}:{unquote(parsed.password)}"
     elif parsed.username:
@@ -80,7 +80,6 @@ def build_singbox_config(hy2_uri: str) -> dict:
         "tls": tls_config,
     }
 
-    # 支持端口跳跃 (mport=20000-30000 或多段逗号分隔)
     mport = get_param("mport")
     if mport:
         port_ranges = []
@@ -97,7 +96,6 @@ def build_singbox_config(hy2_uri: str) -> dict:
     else:
         outbound["server_port"] = port
 
-    # 支持 Salamander 混淆
     obfs_type = get_param("obfs")
     obfs_password = get_param("obfs-password")
     if obfs_type and obfs_type.lower() != "none":
@@ -106,7 +104,6 @@ def build_singbox_config(hy2_uri: str) -> dict:
             "password": obfs_password,
         }
 
-    # 可选带宽参数
     up_mbps = re.sub(r"\D", "", get_param("upmbps"))
     down_mbps = re.sub(r"\D", "", get_param("downmbps"))
     if up_mbps:
@@ -158,7 +155,6 @@ def start_singbox(hy2_uri: str) -> subprocess.Popen:
         text=True
     )
 
-    # 等待本地端口监听就绪（最多 10 秒）
     for _ in range(20):
         if proc.poll() is not None:
             _, stderr = proc.communicate()
@@ -176,7 +172,7 @@ def start_singbox(hy2_uri: str) -> subprocess.Popen:
 
 
 def verify_proxy_ip():
-    """验证代理出口 IP（非致命，仅用于日志确认）"""
+    """验证代理出口 IP"""
     proxy_url = f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
@@ -190,7 +186,7 @@ def verify_proxy_ip():
 
 
 def stop_singbox(proc: subprocess.Popen | None):
-    """关闭 sing-box 进程并清理包含敏感信息的临时配置文件"""
+    """关闭 sing-box 进程并清理临时配置文件"""
     if proc and proc.poll() is None:
         proc.terminate()
         try:
@@ -206,14 +202,24 @@ def stop_singbox(proc: subprocess.Popen | None):
             pass
 
 
-def extract_dates(page):
+def extract_dates(page) -> list[str]:
     """提取页面上的所有日期 (DD/MM/YYYY)"""
     try:
         text = page.inner_text("body")
-        dates = re.findall(r"\b\d{2}/\d{2}/\d{4}\b", text)
-        return dates
+        return re.findall(r"\b\d{2}/\d{2}/\d{4}\b", text)
     except Exception:
         return []
+
+
+def parse_max_date(dates: list[str]) -> datetime | None:
+    """将 DD/MM/YYYY 列表转为最大日期对象，用于判断时间是否延后"""
+    parsed = []
+    for d in dates:
+        try:
+            parsed.append(datetime.strptime(d, "%d/%m/%Y"))
+        except ValueError:
+            continue
+    return max(parsed) if parsed else None
 
 
 def run():
@@ -259,7 +265,7 @@ def run():
             time.sleep(5)
 
             page_text = page.inner_text("body")
-            if "Mes services" not in page_text and "wabiss" not in page_text:
+            if "Mes services" not in page_text and "axxxs" not in page_text and "wabiss" not in page_text:
                 print("❌ Cookie 已失效，请更新 Secrets 中的 COOKIE")
                 page.screenshot(path="result.png", full_page=True)
                 browser.close()
@@ -278,69 +284,103 @@ def run():
                 pass
 
             old_dates = extract_dates(page)
-            print(f"📅 当前页面检测到日期: {old_dates}")
+            old_max_date = parse_max_date(old_dates)
+            print(f"📅 续期前页面日期: {old_dates}")
 
-            print("2. 正在精确定位卡片中的续期按钮...")
-
-            # 1. 优先匹配 "Renouveler gratuitement"（免费续期）
-            # 2. 其次匹配纯 "Renouveler" 按钮
-            # 3. 坚决排除 "À renouveler" (顶部标签) 和 "Renouvelable dans" (倒计时)
+            print("2. 正在定位续期按钮...")
+            # 匹配 "Renouvelable dans"、"Renouveler gratuitement" 或纯 "Renouveler" 按钮
             renew_btn = page.locator("button, a").filter(
-                has_text=re.compile(r"Renouveler\s+gratuitement|^Renouveler$", re.I)
+                has_text=re.compile(r"Renouvelable\s+dans|Renouveler\s+gratuitement|^Renouveler$", re.I)
             ).filter(
                 has_not_text="À renouveler"
-            ).filter(
-                has_not_text="Renouvelable dans"
             )
 
-            not_yet_btn = page.locator("text=/Renouvelable dans \\d+ jour/i")
+            if renew_btn.count() == 0 or not renew_btn.first.is_visible():
+                print("❌ 未找到可点击的续期按钮，请查看截图排查。")
+                page.screenshot(path="result.png", full_page=True)
+                browser.close()
+                sys.exit(1)
 
-            if renew_btn.count() > 0 and renew_btn.first.is_visible():
-                target_text = renew_btn.first.inner_text().strip()
-                print(f"🎉【成功锁定续期按钮】: 【{target_text}】，正在执行点击！")
+            target_btn = renew_btn.first
+            target_text = target_btn.inner_text().strip()
+            print(f"🎯 锁定续期按钮: 【{target_text}】，准备点击...")
 
-                # 点击续费按钮
-                renew_btn.first.click()
-                time.sleep(4)
+            if target_btn.is_disabled():
+                print(f"🔒 按钮处于禁用状态（暂不可续期）: 【{target_text}】")
+                page.screenshot(path="result.png", full_page=True)
+                browser.close()
+                return
 
-                # 确认弹窗处理（如果有）
-                try:
-                    modal_confirm = page.locator(
-                        ".modal.show button, .modal.active button, .swal2-confirm, button:has-text('Confirmer'), button:has-text('Valider')"
-                    ).filter(has_not_text="suppression").filter(has_not_text="Résilier")
-                    if modal_confirm.count() > 0 and modal_confirm.first.is_visible():
-                        modal_confirm.first.click(timeout=3000)
-                        print("✅ 已点击确认弹窗")
-                        time.sleep(3)
-                except Exception:
-                    pass
+            target_btn.click()
+            print("🖱️ 已点击续期按钮，等待 Cloudflare 验证弹窗并自动通过...")
 
-                # 刷新页面验证结果
-                print("3. 正在刷新页面验证结果...")
-                page.reload(wait_until="domcontentloaded")
-                time.sleep(5)
+            # 3. 等待 CF 验证通过并出现绿色成功弹窗（最多等待 60 秒）
+            keep_free_btn = page.locator("button, a").filter(
+                has_text=re.compile(r"Garder\s+mon\s+offre\s+gratuite", re.I)
+            )
+            cf_seen = False
+            cf_passed = False
 
-                new_dates = extract_dates(page)
-                new_page_text = page.inner_text("body")
+            for i in range(60):
+                if keep_free_btn.count() > 0 and keep_free_btn.first.is_visible():
+                    print("✅ Cloudflare 验证已自动通过，已出现【Votre offre gratuite est renouvelée】弹窗！")
+                    cf_passed = True
+                    break
 
-                print(f"📅 刷新后页面日期: {new_dates}")
+                if not cf_seen:
+                    cf_modal = page.locator("text=Vérification rapide")
+                    if cf_modal.count() > 0 and cf_modal.first.is_visible():
+                        print("🛡️ 检测到 Cloudflare 验证弹窗 (Vérification rapide)，等待自动通过...")
+                        cf_seen = True
 
-                if "Actif" in new_page_text and "Suspendu" not in new_page_text:
-                    print("🎉🎉 成功！服务状态已由暂停恢复为 【Actif (正常运行)】！")
-                elif "Renouvelable dans" in new_page_text:
-                    print("🎉🎉 续期成功！按钮已进入下一次续期倒计时状态。")
-                else:
-                    print("✅ 续期流程已完成，请查看最终截图确认。")
+                time.sleep(1)
 
-            elif not_yet_btn.count() > 0:
-                status_text = not_yet_btn.first.inner_text().strip()
-                print(f"🔒【暂不可续期】倒计时状态: 【{status_text}】")
+            if not cf_passed:
+                print("❌ 等待 Cloudflare 验证超时（60秒），未出现【Garder mon offre gratuite】按钮。")
+                page.screenshot(path="result.png", full_page=True)
+                browser.close()
+                sys.exit(1)
+
+            # 4. 点击 "Garder mon offre gratuite" 并等待页面跳转/刷新
+            print("🖱️ 正在点击【Garder mon offre gratuite】...")
+            keep_free_btn.first.click()
+
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            time.sleep(5)
+
+            # 确保回到服务列表页再核对最新日期
+            if "/services" not in page.url:
+                print(f"🔄 页面已跳转至 {page.url}，正在返回服务列表核对日期...")
+                page.goto("https://fridaydev.fr/services/", wait_until="domcontentloaded", timeout=60000)
             else:
-                print("ℹ️ 未发现续期按钮，当前可能已成功续期。")
+                print("🔄 正在刷新服务页面核对最新日期...")
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+
+            time.sleep(5)
+
+            # 5. 验证日期是否延后
+            new_dates = extract_dates(page)
+            new_max_date = parse_max_date(new_dates)
+            print(f"📅 续期后页面日期: {new_dates}")
 
             page.screenshot(path="result.png", full_page=True)
             print("📸 最终截图已保存至 result.png")
             browser.close()
+
+            if old_max_date and new_max_date:
+                if new_max_date > old_max_date:
+                    print(f"🎉🎉 续期成功！到期时间已从 {old_max_date.strftime('%d/%m/%Y')} 延后至 {new_max_date.strftime('%d/%m/%Y')}！")
+                else:
+                    print(f"❌ 续期验证失败！到期时间未延后（续期前: {old_max_date.strftime('%d/%m/%Y')}，续期后: {new_max_date.strftime('%d/%m/%Y')}）。")
+                    sys.exit(1)
+            elif new_dates != old_dates and new_dates:
+                print(f"🎉🎉 续期成功！页面日期已更新: {old_dates} -> {new_dates}")
+            else:
+                print("❌ 续期验证失败！页面日期无变化，请查看 result.png 确认。")
+                sys.exit(1)
     finally:
         stop_singbox(singbox_proc)
 
