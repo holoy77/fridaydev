@@ -33,8 +33,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
-          pip install patchright
-          patchright install chrome
+          pip install "camoufox[geoip]"
+          playwright install-deps firefox
+          python -m camoufox fetch
 
       - name: Run Auto Renew Script
         env:
