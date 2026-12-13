@@ -8,7 +8,7 @@ import time
 import urllib.request
 from datetime import datetime
 from urllib.parse import parse_qs, unquote, urlparse
-from patchright.sync_api import sync_playwright
+from camoufox.sync_api import Camoufox
 
 COOKIE_STR = os.environ.get("COOKIE")
 HY2_URI = os.environ.get("HY2_URI", "").strip()
@@ -34,7 +34,6 @@ for item in COOKIE_STR.split(";"):
 
 
 def build_singbox_config(hy2_uri: str) -> dict:
-    """解析 hy2:// 或 hysteria2:// 链接并生成 sing-box 配置（兼容 sing-box 1.12+）"""
     parsed = urlparse(hy2_uri)
     if parsed.scheme not in ("hy2", "hysteria2"):
         raise ValueError(f"不支持的协议: {parsed.scheme}，请提供 hy2:// 或 hysteria2:// 链接")
@@ -142,7 +141,6 @@ def build_singbox_config(hy2_uri: str) -> dict:
 
 
 def start_singbox(hy2_uri: str) -> subprocess.Popen:
-    """生成配置并启动 sing-box，等待本地代理端口就绪"""
     config = build_singbox_config(hy2_uri)
     with open(SINGBOX_CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
@@ -172,7 +170,6 @@ def start_singbox(hy2_uri: str) -> subprocess.Popen:
 
 
 def verify_proxy_ip():
-    """验证代理出口 IP"""
     proxy_url = f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
@@ -186,7 +183,6 @@ def verify_proxy_ip():
 
 
 def stop_singbox(proc: subprocess.Popen | None):
-    """关闭 sing-box 进程并清理临时配置文件"""
     if proc and proc.poll() is None:
         proc.terminate()
         try:
@@ -203,7 +199,6 @@ def stop_singbox(proc: subprocess.Popen | None):
 
 
 def extract_dates(page) -> list[str]:
-    """提取页面上的所有日期 (DD/MM/YYYY)"""
     try:
         text = page.inner_text("body")
         return re.findall(r"\b\d{2}/\d{2}/\d{4}\b", text)
@@ -212,7 +207,6 @@ def extract_dates(page) -> list[str]:
 
 
 def parse_max_date(dates: list[str]) -> datetime | None:
-    """将 DD/MM/YYYY 列表转为最大日期对象，用于判断时间是否延后"""
     parsed = []
     for d in dates:
         try:
@@ -238,25 +232,19 @@ def run():
         print("ℹ️ 未设置 HY2_URI，将使用直连模式运行。")
 
     try:
-        with sync_playwright() as p:
-            print("🚀 启动浏览器 (Patchright + Chrome)...")
-            launch_kwargs = {
-                "headless": False,
-                "channel": "chrome",
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                ]
-            }
-            if proxy_settings:
-                launch_kwargs["proxy"] = proxy_settings
+        print("🚀 启动浏览器 (Camoufox)...")
+        camoufox_kwargs = {
+            "headless": False,
+            "humanize": True,
+            "os": "windows",
+            "geoip": True,
+            "window": (1920, 1080),
+        }
+        if proxy_settings:
+            camoufox_kwargs["proxy"] = proxy_settings
 
-            browser = p.chromium.launch(**launch_kwargs)
-            context = browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                locale="fr-FR"
-            )
-
+        with Camoufox(**camoufox_kwargs) as browser:
+            context = browser.new_context()
             context.add_cookies(cookies)
             page = context.new_page()
 
@@ -268,12 +256,10 @@ def run():
             if "Mes services" not in page_text and "axxxs" not in page_text and "wabiss" not in page_text:
                 print("❌ Cookie 已失效，请更新 Secrets 中的 COOKIE")
                 page.screenshot(path="result.png", full_page=True)
-                browser.close()
                 sys.exit(1)
 
             print("✅ Cookie 有效，进入服务列表！")
 
-            # 自动点击底部 Cookie 授权按钮（如果有）
             try:
                 accept_cookie_btn = page.locator("button:has-text('Accepter')")
                 if accept_cookie_btn.count() > 0 and accept_cookie_btn.first.is_visible():
@@ -297,31 +283,31 @@ def run():
             if renew_btn.count() == 0 or not renew_btn.first.is_visible():
                 print("❌ 未找到可点击的续期按钮，请查看截图排查。")
                 page.screenshot(path="result.png", full_page=True)
-                browser.close()
                 sys.exit(1)
 
             target_btn = renew_btn.first
             target_text = target_btn.inner_text().strip()
-            print(f"🎯 锁定续期按钮: 【{target_text}】，准备点击...")
+            print(f"🎯 锁定续期按钮: 【{target_text}】")
 
-            if target_btn.is_disabled():
-                print(f"🔒 按钮处于禁用状态（暂不可续期）: 【{target_text}】")
+            if target_btn.is_disabled() or re.search(r"Renouvelable\s+dans", target_text, re.I):
+                print(f"🔒 暂不可续期（冷却中）: 【{target_text}】")
                 page.screenshot(path="result.png", full_page=True)
-                browser.close()
                 return
 
             target_btn.click()
-            print("🖱️ 已点击续期按钮，等待 Cloudflare 验证弹窗并通过...")
+            print("🖱️ 已点击续期按钮，等待 Cloudflare 验证弹窗并自动通过...")
 
-            # 3. 等待 CF 验证通过并出现绿色成功弹窗（最多等待 60 秒）
             keep_free_btn = page.locator("button, a").filter(
-                has_text=re.compile(r"Garder\s+mon\s+offre\s+gratuite", re.I)
+                has_text=re.compile(r"Rester\s+en\s+gratuit|Garder\s+mon\s+offre\s+gratuite", re.I)
             )
+            success_title = page.locator("text=Votre offre gratuite est renouvelée")
             cf_seen = False
             cf_passed = False
 
             for i in range(60):
-                if keep_free_btn.count() > 0 and keep_free_btn.first.is_visible():
+                if (keep_free_btn.count() > 0 and keep_free_btn.first.is_visible()) or (
+                    success_title.count() > 0 and success_title.first.is_visible()
+                ):
                     print("✅ Cloudflare 验证已通过，已出现【Votre offre gratuite est renouvelée】弹窗！")
                     cf_passed = True
                     break
@@ -329,11 +315,10 @@ def run():
                 if not cf_seen:
                     cf_modal = page.locator("text=Vérification rapide")
                     if cf_modal.count() > 0 and cf_modal.first.is_visible():
-                        print("🛡️ 检测到 Cloudflare 验证弹窗 (Vérification rapide)，等待验证通过...")
+                        print("🛡️ 检测到 Cloudflare 验证弹窗 (Vérification rapide)，静默等待自动验证...")
                         cf_seen = True
 
-                # 每隔 5 秒尝试点击一次 Turnstile 复选框区域作为兜底
-                if cf_seen and i > 0 and i % 5 == 0:
+                if cf_seen and i in (20, 35, 50):
                     try:
                         cf_el = page.locator("iframe[src*='challenges.cloudflare.com'], div.cf-turnstile").first
                         if cf_el.count() > 0:
@@ -341,23 +326,23 @@ def run():
                             if box and box["width"] > 0 and box["height"] > 0:
                                 x = box["x"] + 30
                                 y = box["y"] + box["height"] / 2
-                                page.mouse.move(x, y, steps=10)
+                                page.mouse.move(x, y, steps=12)
                                 page.mouse.click(x, y)
-                                print(f"🖱️ 尝试点击 Cloudflare 验证框 ({int(x)}, {int(y)})...")
+                                print(f"🖱️ 第 {i} 秒兜底点击 Cloudflare 验证框 ({int(x)}, {int(y)})...")
                     except Exception:
                         pass
 
                 time.sleep(1)
 
             if not cf_passed:
-                print("❌ 等待 Cloudflare 验证超时（60秒），未出现【Garder mon offre gratuite】按钮。")
+                print("❌ 等待 Cloudflare 验证超时（60秒），未出现续期成功弹窗。")
                 page.screenshot(path="result.png", full_page=True)
-                browser.close()
                 sys.exit(1)
 
-            # 4. 点击 "Garder mon offre gratuite" 并等待页面跳转/刷新
-            print("🖱️ 正在点击【Garder mon offre gratuite】...")
-            keep_free_btn.first.click()
+            if keep_free_btn.count() > 0 and keep_free_btn.first.is_visible():
+                btn_label = keep_free_btn.first.inner_text().strip()
+                print(f"🖱️ 正在点击【{btn_label}】...")
+                keep_free_btn.first.click()
 
             try:
                 page.wait_for_load_state("networkidle", timeout=15000)
@@ -365,7 +350,6 @@ def run():
                 pass
             time.sleep(5)
 
-            # 确保回到服务列表页再核对最新日期
             if "/services" not in page.url:
                 print(f"🔄 页面已跳转至 {page.url}，正在返回服务列表核对日期...")
                 page.goto("https://fridaydev.fr/services/", wait_until="domcontentloaded", timeout=60000)
@@ -375,14 +359,12 @@ def run():
 
             time.sleep(5)
 
-            # 5. 验证日期是否延后
             new_dates = extract_dates(page)
             new_max_date = parse_max_date(new_dates)
             print(f"📅 续期后页面日期: {new_dates}")
 
             page.screenshot(path="result.png", full_page=True)
             print("📸 最终截图已保存至 result.png")
-            browser.close()
 
             if old_max_date and new_max_date:
                 if new_max_date > old_max_date:
