@@ -8,7 +8,7 @@ import time
 import urllib.request
 from datetime import datetime
 from urllib.parse import parse_qs, unquote, urlparse
-from playwright.sync_api import sync_playwright
+from patchright.sync_api import sync_playwright
 
 COOKIE_STR = os.environ.get("COOKIE")
 HY2_URI = os.environ.get("HY2_URI", "").strip()
@@ -239,13 +239,13 @@ def run():
 
     try:
         with sync_playwright() as p:
-            print("🚀 启动无头浏览器...")
+            print("🚀 启动浏览器 (Patchright + Chrome)...")
             launch_kwargs = {
-                "headless": True,
+                "headless": False,
+                "channel": "chrome",
                 "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
-                    "--disable-blink-features=AutomationControlled"
                 ]
             }
             if proxy_settings:
@@ -253,8 +253,8 @@ def run():
 
             browser = p.chromium.launch(**launch_kwargs)
             context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                viewport={"width": 1920, "height": 1080}
+                viewport={"width": 1920, "height": 1080},
+                locale="fr-FR"
             )
 
             context.add_cookies(cookies)
@@ -288,7 +288,6 @@ def run():
             print(f"📅 续期前页面日期: {old_dates}")
 
             print("2. 正在定位续期按钮...")
-            # 匹配 "Renouvelable dans"、"Renouveler gratuitement" 或纯 "Renouveler" 按钮
             renew_btn = page.locator("button, a").filter(
                 has_text=re.compile(r"Renouvelable\s+dans|Renouveler\s+gratuitement|^Renouveler$", re.I)
             ).filter(
@@ -312,7 +311,7 @@ def run():
                 return
 
             target_btn.click()
-            print("🖱️ 已点击续期按钮，等待 Cloudflare 验证弹窗并自动通过...")
+            print("🖱️ 已点击续期按钮，等待 Cloudflare 验证弹窗并通过...")
 
             # 3. 等待 CF 验证通过并出现绿色成功弹窗（最多等待 60 秒）
             keep_free_btn = page.locator("button, a").filter(
@@ -323,15 +322,30 @@ def run():
 
             for i in range(60):
                 if keep_free_btn.count() > 0 and keep_free_btn.first.is_visible():
-                    print("✅ Cloudflare 验证已自动通过，已出现【Votre offre gratuite est renouvelée】弹窗！")
+                    print("✅ Cloudflare 验证已通过，已出现【Votre offre gratuite est renouvelée】弹窗！")
                     cf_passed = True
                     break
 
                 if not cf_seen:
                     cf_modal = page.locator("text=Vérification rapide")
                     if cf_modal.count() > 0 and cf_modal.first.is_visible():
-                        print("🛡️ 检测到 Cloudflare 验证弹窗 (Vérification rapide)，等待自动通过...")
+                        print("🛡️ 检测到 Cloudflare 验证弹窗 (Vérification rapide)，等待验证通过...")
                         cf_seen = True
+
+                # 每隔 5 秒尝试点击一次 Turnstile 复选框区域作为兜底
+                if cf_seen and i > 0 and i % 5 == 0:
+                    try:
+                        cf_el = page.locator("iframe[src*='challenges.cloudflare.com'], div.cf-turnstile").first
+                        if cf_el.count() > 0:
+                            box = cf_el.bounding_box()
+                            if box and box["width"] > 0 and box["height"] > 0:
+                                x = box["x"] + 30
+                                y = box["y"] + box["height"] / 2
+                                page.mouse.move(x, y, steps=10)
+                                page.mouse.click(x, y)
+                                print(f"🖱️ 尝试点击 Cloudflare 验证框 ({int(x)}, {int(y)})...")
+                    except Exception:
+                        pass
 
                 time.sleep(1)
 
